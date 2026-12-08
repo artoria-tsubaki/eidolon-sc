@@ -19,6 +19,7 @@ anywhere else, between segments or in the middle of her words, or after the firs
 out of the reply as if never written.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -44,6 +45,7 @@ _FORMAT = """\
 
 # 情绪与语气提示
 让情绪自然地流露在日语的措辞里：感叹词、语气词、停顿、口语化的说法。但口吻和口癖始终以人设为准，不要为了显得有情绪而夸张。
+- 「、」只放在自然的语法或短语边界。不要把一个词、活用词尾或连续假名逐字拆开，也不要用逐字加顿号来表现缓慢、困倦或犹豫。
 """
 
 _CUES = """\
@@ -76,11 +78,29 @@ DIRECTED_FORMAT_INSTRUCTIONS = _FORMAT + _DIRECTED_CUES
 """The reply format, for a turn voiced with a model that reads paired tags too, and
 directions as long as a director's (`delivery_cues.TAG_READERS`)."""
 
+FRAGMENTED_KANA_RETRY_INSTRUCTION = """\
+# 重写上一版回复
+上一版回复把一个词或连续假名用「、」拆成了逐字片段，不符合日语的自然写法。请丢弃上一版，重新完整回答。
+「、」只能放在自然的语法或短语边界；不要拆开词语或活用词尾，也不要用逐字加顿号表现缓慢、困倦或犹豫。"""
+"""What a retry tells the model after it fragmented kana with Japanese commas."""
+
+_FRAGMENTED_KANA = re.compile(r"(?:[ぁ-ゖァ-ヺー]{1,2}、){3,}[ぁ-ゖァ-ヺー]{1,2}")
+
 
 def format_instructions(voiced_by: FishAudioModel | None) -> str:
     """The reply format, for a turn voiced, or to be read aloud, with `voiced_by`; None for
     one not voiced at all."""
     return DIRECTED_FORMAT_INSTRUCTIONS if voiced_by in TAG_READERS else FORMAT_INSTRUCTIONS
+
+
+def has_fragmented_kana(text: str) -> bool:
+    """Whether `text` repeatedly splits a continuous kana expression into one- or
+    two-kana pieces with Japanese commas, as in ``み、て、く、れ、て、た、の``.
+
+    Natural commas around phrases do not form a run this long, so this detects the model
+    failure without treating a character's normal comma frequency as an error.
+    """
+    return _FRAGMENTED_KANA.search(text) is not None
 
 
 @dataclass(frozen=True)

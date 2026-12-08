@@ -7,7 +7,7 @@ import httpx
 
 from eidolon.llm import ChatMessage
 from eidolon.reply_format import FORMAT_INSTRUCTIONS
-from tests.conftest import MANO_SHEET, ClientFactory
+from tests.conftest import MANO_SHEET, CharacterConfig, ClientFactory
 from tests.fakes import FakeLLM, system_of
 
 
@@ -115,6 +115,64 @@ async def test_reply_streams_japanese_and_chinese_subtitle(make_client: ClientFa
     assert done["type"] == "done"
     assert done["message"]["ja"] == "こんにちは、プロデューサーさん！"
     assert done["message"]["zh"] == "你好，制作人！"
+
+
+async def test_fragmented_kana_reply_is_discarded_and_retried(
+    make_client: ClientFactory, characters: CharacterConfig,
+):
+    malformed = (
+        "<ja>んー、み、て、く、れ、て、た、の。なん、か、うれ、し、い、じゃん。</ja>"
+        "<zh>嗯——你有看到。总觉得有点开心嘛。</zh>"
+    )
+    natural_ja = "んー、見てくれてたの。……なんか、うれしいじゃん。"
+    natural_zh = "嗯——你有看到。……总觉得有点开心嘛。"
+    llm = FakeLLM(
+        [malformed],
+        [f"<ja>{natural_ja}</ja><zh>{natural_zh}</zh>"],
+    )
+    characters.add("toru", "浅倉透", MANO_SHEET)
+    client = make_client(llm)
+    conversation_id = await start_conversation(client, "toru")
+
+    events = await send_turn(client, conversation_id, "刚才有看到哦")
+
+    assert len(llm.prompts) == 2
+    assert "不要把一个词、活用词尾或连续假名逐字拆开" in system_of(llm.prompts[0])
+    assert "上一版回复" not in system_of(llm.prompts[0])
+    assert "上一版回复" in system_of(llm.prompts[1])
+    assert "み、て、く、れ、て、た、の" not in "".join(
+        text for _, text in deltas(events, "ja")
+    )
+    assert events[-1]["message"]["ja"] == natural_ja
+    assert events[-1]["message"]["zh"] == natural_zh
+
+    messages = (await client.get(f"/api/conversations/{conversation_id}/messages")).json()
+    assert [message["ja"] for message in messages if message["role"] == "character"] == [
+        natural_ja
+    ]
+
+
+async def test_natural_toru_style_commas_do_not_trigger_retry(
+    make_client: ClientFactory, characters: CharacterConfig,
+):
+    natural_ja = (
+        "んー、夜は……たぶん寝る。だって、眠いもん。ありがと。ちゃんと、着る。 "
+        "プロデューサーのほうが、心配。そっち、まだ暑いんでしょ。"
+    )
+    natural_zh = (
+        "嗯——晚上啊……大概还是睡。因为，困嘛。谢谢。我会好好穿的。 "
+        "倒是制作人，更让人担心。那边还挺热的吧。"
+    )
+    llm = FakeLLM([f"<ja>{natural_ja}</ja><zh>{natural_zh}</zh>"])
+    characters.add("toru", "浅倉透", MANO_SHEET)
+    client = make_client(llm)
+    conversation_id = await start_conversation(client, "toru")
+
+    events = await send_turn(client, conversation_id, "晚上还睡得着吗？")
+
+    assert len(llm.prompts) == 1
+    assert events[-1]["message"]["ja"] == natural_ja
+    assert events[-1]["message"]["zh"] == natural_zh
 
 
 def deltas(events: list[dict], lang: str) -> list[tuple[int, str]]:

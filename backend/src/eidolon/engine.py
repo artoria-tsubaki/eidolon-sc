@@ -143,7 +143,10 @@ from eidolon.photos import CANNOT_SEND, NOT_RECEIVED, Eligibility, Photos, photo
 from eidolon.producer import ProducerProfile, effective_timezone, local_date, producer_prompt
 from eidolon.recent_moments import moments_section
 from eidolon.reply_format import (
+    FRAGMENTED_KANA_RETRY_INSTRUCTION,
+    ParserEvent,
     format_instructions,
+    has_fragmented_kana,
     PhotoTagged,
     ReplyParser,
     Segment,
@@ -865,6 +868,13 @@ class ConversationEngine:
         recalled_tool = False
         max_rounds = MAX_TOOL_ROUNDS + (1 if image_turn and inspectable and not inspected else 0)
         parser = ReplyParser()
+        # Toru's text replies are held until the complete Japanese can be checked. A
+        # malformed attempt must never reach the browser before it is discarded. Other
+        # characters, and calls, keep their original live stream; withholding a whole reply
+        # would make ordinary text turns less responsive and spoken conversation stall.
+        buffered: list[ParserEvent] | None = (
+            [] if in_call is None and conversation.character_id == "toru" else None
+        )
         try:
             for step in range(max_rounds + 1):
                 # The last round offers the same tools, as some models drop what they thought
@@ -885,6 +895,9 @@ class ConversationEngine:
                             continue
                         said += item
                         for event in parser.feed(item):
+                            if buffered is not None:
+                                buffered.append(event)
+                                continue
                             if isinstance(event, PhotoTagged):
                                 if photo_asked and photo_asked.keeps_tag:
                                     yield self._begin_photo(
@@ -896,7 +909,9 @@ class ConversationEngine:
                     if (close := getattr(stream, "aclose", None)) is not None:
                         await close()  # a stream left part-way lets go of its connection
                 for event in parser.finish():
-                    if not isinstance(event, PhotoTagged):  # never: a tag closes as it is fed
+                    if buffered is not None:
+                        buffered.append(event)
+                    elif not isinstance(event, PhotoTagged):  # never: a tag closes as it is fed
                         yield event
                 # A call to a tool not offered, or made when forbidden, goes unanswered.
                 if not calls or not tools or forbidden:
@@ -936,6 +951,47 @@ class ConversationEngine:
                     if last_round:
                         result = f"{result}\n\n{LAST_ROUND_NOTE}"
                     prompt.append(ChatMessage("tool", result, tool_call_id=call.id))
+
+            if buffered is not None and any(
+                has_fragmented_kana(segment.ja) for segment in parser.complete
+            ):
+                log.warning(
+                    "discarding reply with fragmented kana in conversation %s and retrying",
+                    conversation.id,
+                )
+                first, *rest = prompt
+                retry_prompt = [
+                    replace(
+                        first,
+                        content=f"{first.content}\n\n{FRAGMENTED_KANA_RETRY_INSTRUCTION}",
+                    ),
+                    *rest,
+                ]
+                parser = ReplyParser()
+                buffered = []
+                stream = llms.chat.stream(retry_prompt, tools, forbid_calls=True)
+                try:
+                    while (item := await _unless_stopped(stop, anext, stream, None)) is not None:
+                        if not isinstance(item, str):
+                            continue
+                        for event in parser.feed(item):
+                            buffered.append(event)
+                finally:
+                    if (close := getattr(stream, "aclose", None)) is not None:
+                        await close()
+                buffered.extend(parser.finish())
+                if any(has_fragmented_kana(segment.ja) for segment in parser.complete):
+                    raise EmptyReply("对话模型重试后仍在词语内逐字添加顿号")
+
+            if buffered is not None:
+                for event in buffered:
+                    if isinstance(event, PhotoTagged):
+                        if photo_asked and photo_asked.keeps_tag:
+                            yield self._begin_photo(
+                                character, event.tag, conversation.user_id, photo
+                            )
+                        continue
+                    yield event
         except _Stopped:
             pass
 
